@@ -36,12 +36,23 @@ impl rustc_driver::Callbacks for Callbacks {
         tcx: TyCtxt<'_>,
     ) -> rustc_driver::Compilation {
         let mut report = Report::default();
+        let lowered = &tcx.hir_crate(()).owners;
+        let local_defs =
+            tcx
+                .iter_local_def_id()
+                .filter(
+                    |def_id| matches!(
+                        lowered.get(*def_id),
+                        Some(rustc_hir::MaybeOwner::Owner(_) | rustc_hir::MaybeOwner::NonOwner(_))
+                    ),
+                )
+                .collect::<Vec<_>>();
         {
             let mut checker = Checker {
                 tcx: tcx,
                 report: &mut report,
             };
-            for def_id in tcx.iter_local_def_id() {
+            for def_id in local_defs.iter().copied() {
                 let kind = tcx.def_kind(def_id);
                 let Some(name) = tcx.opt_item_name(def_id.to_def_id()) else {
                     continue;
@@ -100,7 +111,7 @@ impl rustc_driver::Callbacks for Callbacks {
             tcx.hir_visit_all_item_likes_in_crate(&mut checker);
         }
         let map = tcx.sess.source_map();
-        for def_id in tcx.iter_local_def_id() {
+        for def_id in local_defs.iter().copied() {
             #[allow(deprecated)]
             for attr in tcx.get_all_attrs(def_id.to_def_id()) {
                 if !matches!(attr, rustc_hir::Attribute::Unparsed(..)) {
@@ -223,7 +234,7 @@ impl rustc_driver::Callbacks for Callbacks {
         if !tcx.sess.opts.test {
             let executable_only =
                 tcx.crate_types().iter().all(|kind| *kind == rustc_session::config::CrateType::Executable);
-            for def_id in tcx.iter_local_def_id() {
+            for def_id in local_defs.iter().copied() {
                 let kind = tcx.def_kind(def_id);
                 let described = match kind {
                     DefKind::Fn => "function",
