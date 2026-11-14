@@ -173,7 +173,9 @@ impl<'ast> syn::visit::Visit<'ast> for DocAttributes {
         while let Some(meta) = metas.pop() {
             match meta {
                 syn::Meta::NameValue(value) => {
-                    carries_text |= value.path.is_ident("doc");
+                    carries_text |=
+                        value.path.is_ident("doc") &&
+                            matches!(&value.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(_), .. }));
                 },
                 syn::Meta::List(list) => {
                     if !list.path.is_ident("cfg_attr") {
