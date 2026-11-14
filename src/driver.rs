@@ -314,12 +314,21 @@ impl rustc_driver::Callbacks for Callbacks {
                     },
                     _ => (false, false),
                 };
+                let lines = match kind {
+                    DefKind::Fn | DefKind::AssocFn => {
+                        let map = tcx.sess.source_map();
+                        let full = tcx.source_span(def_id).source_callsite();
+                        map.lookup_char_pos(full.hi()).line + 1 - map.lookup_char_pos(full.lo()).line
+                    },
+                    _ => 0,
+                };
                 report.defs.push(Def {
                     key: def_key(tcx, def_id.to_def_id()),
                     kind: described.to_string(),
                     name: name,
                     path: path,
                     line: line,
+                    lines: lines,
                     exempt: exempt,
                     inlinable: inlinable,
                     movable: movable,
@@ -358,6 +367,7 @@ impl rustc_driver::Callbacks for Callbacks {
                     name: ident.name.to_string(),
                     path: path,
                     line: line,
+                    lines: 0,
                     exempt: false,
                     inlinable: false,
                     movable: false,

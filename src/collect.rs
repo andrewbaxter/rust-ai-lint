@@ -363,6 +363,7 @@ impl<'a, 'tcx> Visitor<'tcx> for Walk<'a, 'tcx> {
                         name: name,
                         path: path,
                         line: line,
+                        lines: 0,
                         exempt: exempt,
                         inlinable: false,
                         movable: false,

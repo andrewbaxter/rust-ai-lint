@@ -1021,7 +1021,9 @@ fn main() {
                 .get(&def.key)
                 .is_some_and(|s| s.iter().any(|site| !sites[&def.key].contains(site))) {
                 continue;
-            } else if def.inlinable && total == 1 && by_hand == 1 {
+            } else if def.inlinable && total == 1 && by_hand == 1 &&
+                !(def.lines > 100 &&
+                    sites[&def.key].iter().all(|site| site.rsplitn(3, ':').last() != Some(def.path.as_str()))) {
                 message = format!("{} `{}` is used exactly once; inline it into its one caller", def.kind, def.name);
             } else if let Some(function) = home {
                 let function = function.splitn(3, ':').nth(2).unwrap_or(&function).to_string();

@@ -16,6 +16,7 @@ pub struct Def {
     pub key: String,
     pub kind: String,
     pub line: usize,
+    pub lines: usize,
     pub movable: bool,
     pub name: String,
     pub path: String,
