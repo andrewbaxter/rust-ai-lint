@@ -901,7 +901,9 @@ fn main() {
                                                 .into_iter()
                                                 .flatten()
                                                 .filter_map(|name| Some(name.to_str()?.rsplit_once('-')?.1))
-                                                .map(|hash| dir.join(report_name(&format!("-{}", hash))))
+                                                .map(|hash| format!("-{}", hash))
+                                                .chain([String::new()])
+                                                .map(|extra| dir.join(report_name(&extra)))
                                                 .find(|at| at.is_file());
                                         });
                                 let Some(at) = kept else {
