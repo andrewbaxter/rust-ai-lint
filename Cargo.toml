@@ -10,6 +10,7 @@ description = "Convention linter built on the rust compiler itself, intended to 
 
 [dependencies]
 aargvark = "0.13"
+dirs = "6"
 genemichaels-lib = "0.12"
 quote = "1"
 serde = { version = "1", features = ["derive"] }

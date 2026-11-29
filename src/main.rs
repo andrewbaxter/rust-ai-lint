@@ -59,15 +59,39 @@ use {
     },
 };
 
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+fn apply(
+    repo: &Path,
+    path: &str,
+    mode: &str,
+    at: &Path,
+    source: &str,
+    rendered: &str,
+    committing: bool,
+) -> Result<(), String> {
+    if rendered == source {
+        return Ok(());
+    }
+    if !committing {
+        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
+        return Ok(());
+    }
+    let hash = store(repo, path, rendered)?;
+    git(repo, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, hash, path)])?;
+    if std::fs::read_to_string(at).is_ok_and(|text| text == source) {
+        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
+    }
+    return Ok(());
+}
+
 #[derive(Aargvark)]
 struct Args {
     against: Option<String>,
-    features: Option<Vec<NotFlag>>,
     all_features: Option<()>,
+    features: Option<Vec<NotFlag>>,
     no_default_features: Option<()>,
 }
-
-const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
 fn cargo() -> PathBuf {
     return std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
@@ -102,27 +126,6 @@ fn clear_members(dir: &Path, members: &BTreeSet<String>, depth: usize) {
     }
 }
 
-fn report(mut problems: Vec<Problem>, root: &Path) -> i32 {
-    for problem in &mut problems {
-        problem.path =
-            Path::new(&problem.path)
-                .strip_prefix(root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| problem.path.clone());
-    }
-    problems.sort();
-    problems.dedup();
-    for problem in &problems {
-        println!("{}:{}: [{}] {}", problem.path, problem.line, problem.check, problem.message);
-    }
-    if problems.is_empty() {
-        return 0;
-    }
-    println!("");
-    println!("{} problem(s)", problems.len());
-    return 1;
-}
-
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let out =
         Command::new("git")
@@ -135,53 +138,6 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         return Err(format!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr).trim()));
     }
     return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-}
-
-fn apply(
-    repo: &Path,
-    path: &str,
-    mode: &str,
-    at: &Path,
-    source: &str,
-    rendered: &str,
-    committing: bool,
-) -> Result<(), String> {
-    if rendered == source {
-        return Ok(());
-    }
-    if !committing {
-        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
-        return Ok(());
-    }
-    let hash = store(repo, path, rendered)?;
-    git(repo, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, hash, path)])?;
-    if std::fs::read_to_string(at).is_ok_and(|text| text == source) {
-        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
-    }
-    return Ok(());
-}
-
-fn store(repo: &Path, path: &str, text: &str) -> Result<String, String> {
-    let mut child =
-        Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to run git hash-object: {}", e))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| "git hash-object took no stdin".to_string())?
-        .write_all(text.as_bytes())
-        .map_err(|e| format!("failed to hand {} to git hash-object: {}", path, e))?;
-    let out = child.wait_with_output().map_err(|e| format!("failed to run git hash-object: {}", e))?;
-    if !out.status.success() {
-        return Err("git hash-object failed".to_string());
-    }
-    return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
 }
 
 fn main() {
@@ -384,22 +340,35 @@ fn main() {
                 apply(&repo, path, mode, &at, &source, older, committing)?;
                 continue;
             }
-            let config = (|| {
-                let mut dir = at.parent();
-                while let Some(here) = dir {
+            let config = (|| -> Result<FormatConfig, String> {
+                let global = dirs::config_dir();
+                for here in at.parent().into_iter().flat_map(|p| p.ancestors()).chain(global.as_deref()) {
                     for name in [".genemichaels.json", "genemichaels.json"] {
-                        let Ok(found) = std::fs::read_to_string(here.join(name)) else {
-                            continue;
+                        let candidate = here.join(name);
+                        let found = match std::fs::read_to_string(&candidate) {
+                            Ok(found) => found,
+                            Err(e) if
+                                matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                                ) => continue,
+                            Err(e) => return Err(
+                                format!("failed to read genemichaels config {}: {}", candidate.display(), e),
+                            ),
                         };
-                        let Ok(parsed) = serde_json::from_str(&found) else {
-                            continue;
-                        };
-                        return parsed;
+                        let uncommented =
+                            found
+                                .lines()
+                                .filter(|l| !l.trim_start().starts_with("//"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                        return serde_json::from_str(
+                            &uncommented,
+                        ).map_err(|e| format!("failed to parse genemichaels config {}: {}", candidate.display(), e));
                     }
-                    dir = here.parent();
                 }
-                return FormatConfig::default();
-            })();
+                return Ok(FormatConfig::default());
+            })()?;
             let fixed = (|| -> Result<Option<String>, String> {
                 let (shebang, body) = match source.starts_with("#!/") {
                     false => (None, source.as_str()),
@@ -1049,4 +1018,48 @@ fn main() {
             exit(1);
         },
     }
+}
+
+fn report(mut problems: Vec<Problem>, root: &Path) -> i32 {
+    for problem in &mut problems {
+        problem.path =
+            Path::new(&problem.path)
+                .strip_prefix(root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| problem.path.clone());
+    }
+    problems.sort();
+    problems.dedup();
+    for problem in &problems {
+        println!("{}:{}: [{}] {}", problem.path, problem.line, problem.check, problem.message);
+    }
+    if problems.is_empty() {
+        return 0;
+    }
+    println!("");
+    println!("{} problem(s)", problems.len());
+    return 1;
+}
+
+fn store(repo: &Path, path: &str, text: &str) -> Result<String, String> {
+    let mut child =
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to run git hash-object: {}", e))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "git hash-object took no stdin".to_string())?
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("failed to hand {} to git hash-object: {}", path, e))?;
+    let out = child.wait_with_output().map_err(|e| format!("failed to run git hash-object: {}", e))?;
+    if !out.status.success() {
+        return Err("git hash-object failed".to_string());
+    }
+    return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
 }
