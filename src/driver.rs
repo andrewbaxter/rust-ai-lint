@@ -13,6 +13,7 @@ use {
             is_upper_camel,
         },
         wire::{
+            BINARY_PACKAGES_ENV,
             Def,
             Problem,
             Report,
@@ -232,8 +233,18 @@ impl rustc_driver::Callbacks for Callbacks {
             });
         }
         if !tcx.sess.opts.test {
+            let in_binary_package =
+                std::env::var(
+                    "CARGO_MANIFEST_DIR",
+                ).is_ok_and(
+                    |dir| std::env::var(BINARY_PACKAGES_ENV)
+                        .unwrap_or_default()
+                        .lines()
+                        .any(|package_dir| package_dir == dir),
+                );
             let executable_only =
-                tcx.crate_types().iter().all(|kind| *kind == rustc_session::config::CrateType::Executable);
+                in_binary_package ||
+                    tcx.crate_types().iter().all(|kind| *kind == rustc_session::config::CrateType::Executable);
             for def_id in local_defs.iter().copied() {
                 let kind = tcx.def_kind(def_id);
                 let described = match kind {
@@ -412,6 +423,25 @@ impl rustc_driver::Callbacks for Callbacks {
             println!("rust-ai-lint: cannot write findings to {}: {}", at.display(), e);
             exit(1);
         }
+        return rustc_driver::Compilation::Continue;
+    }
+
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &rustc_interface::interface::Compiler,
+        _krate: &mut rustc_ast::Crate,
+    ) -> rustc_driver::Compilation {
+        compiler
+            .sess
+            .psess
+            .env_depinfo
+            .lock()
+            .insert(
+                (
+                    rustc_span::Symbol::intern(BINARY_PACKAGES_ENV),
+                    std::env::var(BINARY_PACKAGES_ENV).ok().as_deref().map(rustc_span::Symbol::intern),
+                ),
+            );
         return rustc_driver::Compilation::Continue;
     }
 }

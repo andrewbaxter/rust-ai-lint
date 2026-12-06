@@ -3,11 +3,8 @@ use serde::{
     Serialize,
 };
 
+pub const BINARY_PACKAGES_ENV: &str = "RUST_AI_LINT_BINARY_PACKAGES";
 pub const WRAP_ENV: &str = "RUST_AI_LINT_WRAP";
-
-pub fn report_name(extra_filename: &str) -> String {
-    return format!("rust-ai-lint{}.json", extra_filename);
-}
 
 #[derive(Serialize, Deserialize)]
 pub struct Def {
@@ -35,6 +32,10 @@ pub struct Report {
     pub defs: Vec<Def>,
     pub problems: Vec<Problem>,
     pub uses: Vec<Use>,
+}
+
+pub fn report_name(extra_filename: &str) -> String {
+    return format!("rust-ai-lint{}.json", extra_filename);
 }
 
 #[derive(Serialize, Deserialize)]

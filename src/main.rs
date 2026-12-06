@@ -21,6 +21,7 @@ use {
         vark,
     },
     crate::wire::{
+        BINARY_PACKAGES_ENV,
         Def,
         Problem,
         Report,
@@ -680,6 +681,7 @@ fn main() {
         }
         let mut workspaces: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<Option<String>>>> = BTreeMap::new();
         let mut member_ids: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let mut binary_packages = BTreeSet::new();
         for manifest in manifests {
             let out =
                 Command::new(cargo())
@@ -713,6 +715,26 @@ fn main() {
                 };
                 if let Some(id) = package.get("id").and_then(|v| v.as_str()) {
                     ids.insert(id.to_string());
+                }
+                let has_binary =
+                    package
+                        .get("targets")
+                        .and_then(|v| v.as_array())
+                        .unwrap_or(&vec![])
+                        .iter()
+                        .any(
+                            |target| target
+                                .get("kind")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin"))),
+                        );
+                let package_dir =
+                    package
+                        .get("manifest_path")
+                        .and_then(|v| v.as_str())
+                        .and_then(|manifest_path| Path::new(manifest_path).parent());
+                if let Some(package_dir) = package_dir.filter(|_| has_binary) {
+                    binary_packages.insert(package_dir.display().to_string());
                 }
                 let mut targets = BTreeSet::new();
                 let mut native = true;
@@ -799,6 +821,10 @@ fn main() {
                             .env("RUSTC_WORKSPACE_WRAPPER", &exe)
                             .env("CARGO_TARGET_DIR", &target)
                             .env(WRAP_ENV, "1")
+                            .env(
+                                BINARY_PACKAGES_ENV,
+                                binary_packages.iter().cloned().collect::<Vec<_>>().join("\n"),
+                            )
                             .stdout(Stdio::piped())
                             .spawn()
                             .map_err(
