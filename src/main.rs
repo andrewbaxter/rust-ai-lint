@@ -26,6 +26,7 @@ use {
         Def,
         Problem,
         Report,
+        Scope,
         TESTED_TARGETS_ENV,
         Use,
         WRAP_ENV,
@@ -62,87 +63,6 @@ use {
     },
 };
 
-const WASM_TARGET: &str = "wasm32-unknown-unknown";
-
-fn apply(
-    repo: &Path,
-    path: &str,
-    mode: &str,
-    at: &Path,
-    source: &str,
-    rendered: &str,
-    committing: bool,
-) -> Result<(), String> {
-    if rendered == source {
-        return Ok(());
-    }
-    if !committing {
-        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
-        return Ok(());
-    }
-    let hash = store(repo, path, rendered)?;
-    git(repo, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, hash, path)])?;
-    if std::fs::read_to_string(at).is_ok_and(|text| text == source) {
-        std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
-    }
-    return Ok(());
-}
-
-#[derive(Aargvark)]
-struct Args {
-    against: Option<String>,
-    all_features: Option<()>,
-    features: Option<Vec<NotFlag>>,
-    no_default_features: Option<()>,
-}
-
-fn cargo() -> PathBuf {
-    return std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
-}
-
-fn clear_members(dir: &Path, members: &BTreeSet<String>, depth: usize) {
-    if depth > 4 {
-        return;
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let stem = name.rsplit_once('-').map(|(before, _)| before.to_string()).unwrap_or_else(|| name.clone());
-        let named_after_member = [&name, &stem].into_iter().any(|candidate| {
-            let underscored = candidate.replace('-', "_");
-            return members.iter().any(|member| {
-                return member == candidate || member.replace('-', "_") == underscored;
-            });
-        });
-        if named_after_member {
-            let _ = std::fs::remove_dir_all(&path);
-            continue;
-        }
-        clear_members(&path, members, depth + 1);
-    }
-}
-
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out =
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run git {:?}: {}", args, e))?;
-    if !out.status.success() {
-        return Err(format!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-}
-
 fn main() {
     let wrapping = std::env::var_os(WRAP_ENV).is_some() && std::env::args_os().count() > 1;
     if wrapping {
@@ -159,6 +79,76 @@ fn main() {
         return;
     }
     match (|| -> Result<i32, String> {
+        fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+            let out =
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(args)
+                    .output()
+                    .map_err(|e| format!("failed to run git {:?}: {}", args, e))?;
+            if !out.status.success() {
+                return Err(format!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+
+        fn store(repo: &Path, path: &str, text: &str) -> Result<String, String> {
+            let mut child =
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["hash-object", "-w", "--stdin"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("failed to run git hash-object: {}", e))?;
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| "git hash-object took no stdin".to_string())?
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("failed to hand {} to git hash-object: {}", path, e))?;
+            let out = child.wait_with_output().map_err(|e| format!("failed to run git hash-object: {}", e))?;
+            if !out.status.success() {
+                return Err("git hash-object failed".to_string());
+            }
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+
+        #[derive(Aargvark)]
+        struct Args {
+            against: Option<String>,
+            all_features: Option<()>,
+            features: Option<Vec<NotFlag>>,
+            no_default_features: Option<()>,
+        }
+
+        fn cargo() -> PathBuf {
+            return std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
+        }
+
+        fn report(mut problems: Vec<Problem>, root: &Path) -> i32 {
+            for problem in &mut problems {
+                problem.path =
+                    Path::new(&problem.path)
+                        .strip_prefix(root)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| problem.path.clone());
+            }
+            problems.sort();
+            problems.dedup();
+            for problem in &problems {
+                println!("{}:{}: [{}] {}", problem.path, problem.line, problem.check, problem.message);
+            }
+            if problems.is_empty() {
+                return 0;
+            }
+            println!("");
+            println!("{} problem(s)", problems.len());
+            return 1;
+        }
+
         let args = vark::<Args>();
         let against = args.against.unwrap_or_else(|| "HEAD".to_string());
         let features: Vec<String> = args.features.unwrap_or_default().into_iter().map(|f| f.0).collect();
@@ -322,6 +312,30 @@ fn main() {
             }
         }
         for entry in git(&repo, &["ls-files", "--stage", "-z"])?.split('\0') {
+            fn apply(
+                repo: &Path,
+                path: &str,
+                mode: &str,
+                at: &Path,
+                source: &str,
+                rendered: &str,
+                committing: bool,
+            ) -> Result<(), String> {
+                if rendered == source {
+                    return Ok(());
+                }
+                if !committing {
+                    std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
+                    return Ok(());
+                }
+                let hash = store(repo, path, rendered)?;
+                git(repo, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, hash, path)])?;
+                if std::fs::read_to_string(at).is_ok_and(|text| text == source) {
+                    std::fs::write(at, rendered).map_err(|e| format!("cannot write {}: {}", at.display(), e))?;
+                }
+                return Ok(());
+            }
+
             let Some((meta, path)) = entry.split_once('\t') else {
                 continue;
             };
@@ -750,6 +764,7 @@ fn main() {
                 let mut targets = BTreeSet::new();
                 let mut native = true;
                 for dep in package.get("dependencies").and_then(|v| v.as_array()).unwrap_or(&vec![]) {
+                    const WASM_TARGET: &str = "wasm32-unknown-unknown";
                     if dep.get("kind").is_some_and(|k| !k.is_null()) {
                         continue;
                     }
@@ -785,6 +800,39 @@ fn main() {
         let mut reports: Vec<Report> = vec![];
         let mut warnings: Vec<Problem> = vec![];
         for (workspace_root, members) in &workspaces {
+            fn clear_members(dir: &Path, members: &BTreeSet<String>, depth: usize) {
+                if depth > 4 {
+                    return;
+                }
+                let entries = match std::fs::read_dir(dir) {
+                    Ok(e) => e,
+                    Err(_) => return,
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let stem =
+                        name
+                            .rsplit_once('-')
+                            .map(|(before, _)| before.to_string())
+                            .unwrap_or_else(|| name.clone());
+                    let named_after_member = [&name, &stem].into_iter().any(|candidate| {
+                        let underscored = candidate.replace('-', "_");
+                        return members.iter().any(|member| {
+                            return member == candidate || member.replace('-', "_") == underscored;
+                        });
+                    });
+                    if named_after_member {
+                        let _ = std::fs::remove_dir_all(&path);
+                        continue;
+                    }
+                    clear_members(&path, members, depth + 1);
+                }
+            }
+
             let target = workspace_root.join("target").join("rust-ai-lint");
             let names = members.keys().cloned().collect();
             let ids = &member_ids[workspace_root];
@@ -986,7 +1034,8 @@ fn main() {
         }
         let mut sites: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut written: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let mut functions: HashMap<String, Vec<String>> = HashMap::new();
+        let mut scopes: HashMap<String, Vec<Scope>> = HashMap::new();
+        let mut unmovable: BTreeSet<String> = BTreeSet::new();
         let mut test_sites: HashMap<String, BTreeSet<String>> = HashMap::new();
         for use_ in uses {
             if use_.test {
@@ -1000,11 +1049,17 @@ fn main() {
                 continue;
             }
             sites.entry(use_.key.clone()).or_default().insert(use_.site.clone());
-            let common = functions.entry(use_.key.clone()).or_insert_with(|| use_.functions.clone());
-            let shared = common.iter().zip(&use_.functions).take_while(|(a, b)| a == b).count();
-            common.truncate(shared);
             let site_path = use_.site.rsplitn(3, ':').last().unwrap_or("");
-            if !use_.generated && ours(site_path) {
+            let by_hand = !use_.generated && ours(site_path);
+            if !use_.scopes.iter().any(|scope| scope.key == use_.key) {
+                let common = scopes.entry(use_.key.clone()).or_insert_with(|| use_.scopes.clone());
+                let shared = common.iter().zip(&use_.scopes).take_while(|(a, b)| a.key == b.key).count();
+                common.truncate(shared);
+                if !by_hand {
+                    unmovable.insert(use_.key.clone());
+                }
+            }
+            if by_hand {
                 written.entry(use_.key).or_default().insert(use_.site);
             }
         }
@@ -1029,22 +1084,35 @@ fn main() {
             }
             let total = sites.get(&def.key).map(|s| s.len()).unwrap_or(0);
             let by_hand = written.get(&def.key).map(|s| s.len()).unwrap_or(0);
+            let large_elsewhere =
+                def.lines > 100 &&
+                    sites
+                        .get(&def.key)
+                        .is_some_and(
+                            |s| s.iter().all(|site| site.rsplitn(3, ':').last() != Some(def.path.as_str())),
+                        );
             let home =
-                functions
+                scopes
                     .get(&def.key)
-                    .filter(|_| def.movable && total == by_hand)
-                    .and_then(|common| common.last().cloned());
+                    .filter(|_| def.movable && !unmovable.contains(&def.key) && !large_elsewhere)
+                    .and_then(|common| common.iter().rev().find(|scope| scope.key.starts_with("block:")))
+                    .filter(|block| !def.scopes.iter().any(|scope| scope.key == block.key));
             let message;
             if total == 0 {
                 message = format!("{} `{}` is never used; delete it", def.kind, def.name);
-            } else if def.inlinable && total == 1 && by_hand == 1 &&
-                !(def.lines > 100 &&
-                    sites[&def.key].iter().all(|site| site.rsplitn(3, ':').last() != Some(def.path.as_str()))) {
+            } else if def.inlinable && total == 1 && by_hand == 1 && !large_elsewhere {
                 message = format!("{} `{}` is used exactly once; inline it into its one caller", def.kind, def.name);
-            } else if let Some(function) = home {
-                let function = function.splitn(3, ':').nth(2).unwrap_or(&function).to_string();
-                message =
-                    format!("{} `{}` is only used in `{}`; move it into that function", def.kind, def.name, function);
+            } else if let Some(block) = home {
+                let block_path = block.key["block:".len()..].rsplitn(3, ':').last().unwrap_or("");
+                let place = match block_path == def.path {
+                    true => block.label.clone(),
+                    false => format!(
+                        "{} in {}",
+                        block.label,
+                        Path::new(block_path).strip_prefix(&root).unwrap_or(Path::new(block_path)).display()
+                    ),
+                };
+                message = format!("{} `{}` is only used in {}; move it in there", def.kind, def.name, place);
             } else {
                 continue;
             }
@@ -1063,48 +1131,4 @@ fn main() {
             exit(1);
         },
     }
-}
-
-fn report(mut problems: Vec<Problem>, root: &Path) -> i32 {
-    for problem in &mut problems {
-        problem.path =
-            Path::new(&problem.path)
-                .strip_prefix(root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| problem.path.clone());
-    }
-    problems.sort();
-    problems.dedup();
-    for problem in &problems {
-        println!("{}:{}: [{}] {}", problem.path, problem.line, problem.check, problem.message);
-    }
-    if problems.is_empty() {
-        return 0;
-    }
-    println!("");
-    println!("{} problem(s)", problems.len());
-    return 1;
-}
-
-fn store(repo: &Path, path: &str, text: &str) -> Result<String, String> {
-    let mut child =
-        Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to run git hash-object: {}", e))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| "git hash-object took no stdin".to_string())?
-        .write_all(text.as_bytes())
-        .map_err(|e| format!("failed to hand {} to git hash-object: {}", path, e))?;
-    let out = child.wait_with_output().map_err(|e| format!("failed to run git hash-object: {}", e))?;
-    if !out.status.success() {
-        return Err("git hash-object failed".to_string());
-    }
-    return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
 }

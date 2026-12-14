@@ -4,6 +4,7 @@ use {
             Walk,
             def_key,
             place,
+            scopes,
         },
         style::{
             Checker,
@@ -310,10 +311,8 @@ impl rustc_driver::Callbacks for Callbacks {
                     return !executable_only && tcx.effective_visibilities(()).is_exported(def_id);
                 })();
                 let (inlinable, movable) = match kind {
-                    DefKind::Fn | DefKind::AssocFn | DefKind::Const { .. } | DefKind::AssocConst { .. } => (
-                        true,
-                        false,
-                    ),
+                    DefKind::Fn | DefKind::Const { .. } => (true, true),
+                    DefKind::AssocFn | DefKind::AssocConst { .. } => (true, false),
                     DefKind::Static { mutability, .. } => {
                         let plain_data =
                             mutability == rustc_ast::Mutability::Not &&
@@ -321,9 +320,12 @@ impl rustc_driver::Callbacks for Callbacks {
                                     .type_of(def_id)
                                     .instantiate_identity()
                                     .is_freeze(tcx, rustc_middle::ty::TypingEnv::post_analysis(tcx, def_id));
-                        let global = tcx.def_kind(tcx.parent(def_id.to_def_id())) == DefKind::Mod;
-                        (plain_data, !plain_data && global)
+                        (plain_data, true)
                     },
+                    DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias | DefKind::Trait => (
+                        false,
+                        true,
+                    ),
                     _ => (false, false),
                 };
                 let lines = match kind {
@@ -344,6 +346,10 @@ impl rustc_driver::Callbacks for Callbacks {
                     exempt: exempt,
                     inlinable: inlinable,
                     movable: movable,
+                    scopes: match movable {
+                        true => scopes(tcx, tcx.local_def_id_to_hir_id(def_id)),
+                        false => vec![],
+                    },
                 });
             }
             for item_id in tcx.hir_crate_items(()).free_items().filter(|_| executable_only) {
@@ -383,6 +389,7 @@ impl rustc_driver::Callbacks for Callbacks {
                     exempt: false,
                     inlinable: false,
                     movable: false,
+                    scopes: vec![],
                 });
             }
         }

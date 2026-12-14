@@ -18,6 +18,7 @@ pub struct Def {
     pub movable: bool,
     pub name: String,
     pub path: String,
+    pub scopes: Vec<Scope>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,11 +40,17 @@ pub fn report_name(extra_filename: &str) -> String {
     return format!("rust-ai-lint{}.json", extra_filename);
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Scope {
+    pub key: String,
+    pub label: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Use {
-    pub functions: Vec<String>,
     pub generated: bool,
     pub key: String,
+    pub scopes: Vec<Scope>,
     pub site: String,
     pub test: bool,
 }

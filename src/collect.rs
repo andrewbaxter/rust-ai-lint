@@ -3,6 +3,7 @@ use {
         Def,
         Problem,
         Report,
+        Scope,
         Use,
     },
     rustc_hir::{
@@ -86,6 +87,65 @@ pub fn place(tcx: TyCtxt<'_>, span: Span) -> Option<(String, usize, usize)> {
     return Some((out.display().to_string(), location.line, location.col.0 + 1));
 }
 
+pub fn scopes(tcx: TyCtxt<'_>, at: HirId) -> Vec<Scope> {
+    let mut out = vec![];
+    for (hir_id, node) in std::iter::once((at, tcx.hir_node(at))).chain(tcx.hir_parent_iter(at)) {
+        match node {
+            rustc_hir::Node::Block(block) => {
+                if block.span.from_expansion() {
+                    continue;
+                }
+                let Some((path, line, col)) = place(tcx, block.span) else {
+                    continue;
+                };
+                let holder = tcx.parent_hir_id(hir_id);
+                let body_of =
+                    tcx
+                        .parent_hir_node(holder)
+                        .associated_body()
+                        .filter(|(_, body)| tcx.hir_body(*body).value.hir_id == holder)
+                        .map(|(owner, _)| owner);
+                let label = match body_of.map(|owner| (owner, tcx.def_kind(owner))) {
+                    Some((owner, DefKind::Fn)) => format!("function `{}`", tcx.item_name(owner.to_def_id())),
+                    Some((owner, DefKind::AssocFn)) => format!("method `{}`", tcx.item_name(owner.to_def_id())),
+                    Some((_, DefKind::Closure)) => format!("the closure body at line {}", line),
+                    _ => format!("the block at line {}", line),
+                };
+                out.push(Scope {
+                    key: format!("block:{}:{}:{}", path, line, col),
+                    label: label,
+                });
+            },
+            rustc_hir::Node::Item(item) => {
+                out.push(Scope {
+                    key: def_key(tcx, item.owner_id.to_def_id()),
+                    label: String::new(),
+                });
+                if let rustc_hir::ItemKind::Impl(..) = item.kind {
+                    let own = tcx.type_of(item.owner_id).instantiate_identity().ty_adt_def().map(|adt| adt.did());
+                    if let Some(own) = own.filter(|own| own.is_local()) {
+                        out.push(Scope {
+                            key: def_key(tcx, own),
+                            label: String::new(),
+                        });
+                    }
+                }
+            },
+            rustc_hir::Node::ImplItem(rustc_hir::ImplItem { owner_id, .. }) |
+            rustc_hir::Node::TraitItem(rustc_hir::TraitItem { owner_id, .. }) |
+            rustc_hir::Node::ForeignItem(rustc_hir::ForeignItem { owner_id, .. }) => {
+                out.push(Scope {
+                    key: def_key(tcx, owner_id.to_def_id()),
+                    label: String::new(),
+                });
+            },
+            _ => { },
+        }
+    }
+    out.reverse();
+    return out;
+}
+
 pub struct Walk<'a, 'tcx> {
     pub generated: bool,
     pub imports: HashMap<(LocalDefId, Symbol), Vec<(DefId, Vec<Res>)>>,
@@ -102,18 +162,9 @@ impl<'a, 'tcx> Walk<'a, 'tcx> {
             None => format!("{:?}", span),
         };
         let generated = self.generated || span.from_expansion();
-        let mut functions = vec![];
-        let mut scope = Some(at.owner.def_id);
-        while let Some(def_id) = scope {
-            if matches!(self.tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
-                functions.push(def_key(self.tcx, def_id.to_def_id()));
-            }
-            scope = self.tcx.opt_local_parent(def_id);
-        }
-        functions.reverse();
         let test = self.tcx.sess.is_test_crate() && key.starts_with("def:");
         self.report.uses.push(Use {
-            functions: functions,
+            scopes: scopes(self.tcx, at),
             key: key,
             site: site,
             generated: generated,
@@ -367,6 +418,7 @@ impl<'a, 'tcx> Visitor<'tcx> for Walk<'a, 'tcx> {
                         exempt: exempt,
                         inlinable: false,
                         movable: false,
+                        scopes: vec![],
                     });
                 }
             }
