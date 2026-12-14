@@ -190,6 +190,54 @@ impl rustc_driver::Callbacks for Callbacks {
                     DefKind::Macro(..) => checker.name(span, &name, "macro", "snake_case", is_snake(&name)),
                     _ => { },
                 }
+                let non_exhaustive = match kind {
+                    DefKind::Enum => tcx.adt_def(def_id).is_variant_list_non_exhaustive(),
+                    DefKind::Struct | DefKind::Union => {
+                        tcx.adt_def(def_id).non_enum_variant().is_field_list_non_exhaustive()
+                    },
+                    DefKind::Variant => {
+                        let adt = tcx.adt_def(tcx.parent(def_id.to_def_id()));
+                        adt.variant_with_id(def_id.to_def_id()).is_field_list_non_exhaustive()
+                    },
+                    _ => false,
+                };
+                if non_exhaustive {
+                    checker.problem(
+                        "non_exhaustive",
+                        span,
+                        format!("`{}` is marked `#[non_exhaustive]`; remove the attribute", name),
+                    );
+                }
+                if kind == DefKind::Variant {
+                    let rustc_hir::Node::Variant(variant) = tcx.hir_node_by_def_id(def_id) else {
+                        continue;
+                    };
+                    let shape = match variant.data {
+                        rustc_hir::VariantData::Unit(..) => None,
+                        rustc_hir::VariantData::Tuple(fields, ..) if fields.len() == 1 => None,
+                        rustc_hir::VariantData::Tuple(fields, ..) if fields.is_empty() => Some(
+                            format!("variant `{}` has empty parentheses; write it as a unit variant", name),
+                        ),
+                        rustc_hir::VariantData::Tuple(..) => Some(
+                            format!(
+                                "variant `{0}` has several tuple fields; move them into a struct and write `{0}(TheStruct)`",
+                                name
+                            ),
+                        ),
+                        rustc_hir::VariantData::Struct { fields, .. } if fields.is_empty() => Some(
+                            format!("variant `{}` has empty braces; write it as a unit variant", name),
+                        ),
+                        rustc_hir::VariantData::Struct { .. } => Some(
+                            format!(
+                                "variant `{0}` has named fields; move them into a struct and write `{0}(TheStruct)`",
+                                name
+                            ),
+                        ),
+                    };
+                    if let Some(message) = shape {
+                        checker.problem("variants", span, message);
+                    }
+                }
             }
             tcx.hir_visit_all_item_likes_in_crate(&mut checker);
         }
