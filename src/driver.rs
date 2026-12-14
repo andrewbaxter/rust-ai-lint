@@ -17,6 +17,7 @@ use {
             Def,
             Problem,
             Report,
+            TESTED_TARGETS_ENV,
             report_name,
         },
     },
@@ -442,6 +443,40 @@ impl rustc_driver::Callbacks for Callbacks {
                     std::env::var(BINARY_PACKAGES_ENV).ok().as_deref().map(rustc_span::Symbol::intern),
                 ),
             );
+        compiler
+            .sess
+            .psess
+            .env_depinfo
+            .lock()
+            .insert(
+                (
+                    rustc_span::Symbol::intern(TESTED_TARGETS_ENV),
+                    std::env::var(TESTED_TARGETS_ENV).ok().as_deref().map(rustc_span::Symbol::intern),
+                ),
+            );
         return rustc_driver::Compilation::Continue;
+    }
+
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        if config.opts.test {
+            return;
+        }
+        let rustc_session::config::Input::File(input) = &config.input else {
+            return;
+        };
+        let input = input.canonicalize().unwrap_or_else(|_| input.clone());
+        let tested =
+            std::env::var(TESTED_TARGETS_ENV)
+                .unwrap_or_default()
+                .lines()
+                .any(|target| std::path::Path::new(target).canonicalize().is_ok_and(|target| target == input));
+        if tested {
+            config
+                .lint_caps
+                .insert(
+                    rustc_lint_defs::LintId::of(rustc_lint_defs::builtin::DEAD_CODE),
+                    rustc_lint_defs::Level::Allow,
+                );
+        }
     }
 }

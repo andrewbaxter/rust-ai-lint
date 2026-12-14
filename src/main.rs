@@ -10,6 +10,7 @@ extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
+extern crate rustc_lint_defs;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
@@ -25,6 +26,7 @@ use {
         Def,
         Problem,
         Report,
+        TESTED_TARGETS_ENV,
         Use,
         WRAP_ENV,
         report_name,
@@ -682,6 +684,7 @@ fn main() {
         let mut workspaces: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<Option<String>>>> = BTreeMap::new();
         let mut member_ids: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let mut binary_packages = BTreeSet::new();
+        let mut tested_targets = BTreeSet::new();
         for manifest in manifests {
             let out =
                 Command::new(cargo())
@@ -733,6 +736,14 @@ fn main() {
                         .get("manifest_path")
                         .and_then(|v| v.as_str())
                         .and_then(|manifest_path| Path::new(manifest_path).parent());
+                for target in package.get("targets").and_then(|v| v.as_array()).unwrap_or(&vec![]) {
+                    if target.get("test").and_then(|v| v.as_bool()) != Some(true) {
+                        continue;
+                    }
+                    if let Some(src_path) = target.get("src_path").and_then(|v| v.as_str()) {
+                        tested_targets.insert(src_path.to_string());
+                    }
+                }
                 if let Some(package_dir) = package_dir.filter(|_| has_binary) {
                     binary_packages.insert(package_dir.display().to_string());
                 }
@@ -825,6 +836,7 @@ fn main() {
                                 BINARY_PACKAGES_ENV,
                                 binary_packages.iter().cloned().collect::<Vec<_>>().join("\n"),
                             )
+                            .env(TESTED_TARGETS_ENV, tested_targets.iter().cloned().collect::<Vec<_>>().join("\n"))
                             .stdout(Stdio::piped())
                             .spawn()
                             .map_err(
@@ -1004,6 +1016,17 @@ fn main() {
             if !judged.insert(def.key.clone()) {
                 continue;
             }
+            let tested =
+                test_sites
+                    .get(&def.key)
+                    .is_some_and(
+                        |s| s
+                            .iter()
+                            .any(|site| !sites.get(&def.key).is_some_and(|normal| normal.contains(site))),
+                    );
+            if tested {
+                continue;
+            }
             let total = sites.get(&def.key).map(|s| s.len()).unwrap_or(0);
             let by_hand = written.get(&def.key).map(|s| s.len()).unwrap_or(0);
             let home =
@@ -1014,10 +1037,6 @@ fn main() {
             let message;
             if total == 0 {
                 message = format!("{} `{}` is never used; delete it", def.kind, def.name);
-            } else if test_sites
-                .get(&def.key)
-                .is_some_and(|s| s.iter().any(|site| !sites[&def.key].contains(site))) {
-                continue;
             } else if def.inlinable && total == 1 && by_hand == 1 &&
                 !(def.lines > 100 &&
                     sites[&def.key].iter().all(|site| site.rsplitn(3, ':').last() != Some(def.path.as_str()))) {
