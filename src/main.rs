@@ -1,9 +1,7 @@
 #![feature(rustc_private)]
 
 mod collect;
-mod comments;
 mod driver;
-mod style;
 mod wire;
 
 extern crate rustc_ast;
@@ -29,12 +27,14 @@ use {
         Scope,
         TESTED_TARGETS_ENV,
         Use,
-        WRAP_ENV,
         report_name,
     },
     genemichaels_lib::{
+        Comment,
         CommentMode,
         FormatConfig,
+        HashLineColumn,
+        Whitespace,
         WhitespaceMode,
         extract_whitespaces,
         format_ast,
@@ -64,6 +64,7 @@ use {
 };
 
 fn main() {
+    const WRAP_ENV: &str = "RUST_AI_LINT_WRAP";
     let wrapping = std::env::var_os(WRAP_ENV).is_some() && std::env::args_os().count() > 1;
     if wrapping {
         let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -387,6 +388,225 @@ fn main() {
                 return Ok(FormatConfig::default());
             })()?;
             let fixed = (|| -> Result<Option<String>, String> {
+                fn anchor(lines: &[&str], line: usize) -> String {
+                    let mut taken = vec![];
+                    for at in line - 1 .. (line + 8).min(lines.len()) {
+                        let text = lines[at].trim();
+                        taken.push(text);
+                        if !text.starts_with('#') {
+                            break;
+                        }
+                    }
+                    return collapse(&taken.join(" "));
+                }
+
+                struct At {
+                    index: usize,
+                    inner: bool,
+                    key: HashLineColumn,
+                }
+
+                fn collapse(text: &str) -> String {
+                    return text.split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+
+                fn doc_attributes(file: &syn::File) -> Vec<(String, usize)> {
+                    struct DocAttributes {
+                        found: Vec<(String, usize)>,
+                    }
+
+                    impl<'ast> syn::visit::Visit<'ast> for DocAttributes {
+                        fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+                            let mut metas = vec![attribute.meta.clone()];
+                            let mut carries_text = false;
+                            while let Some(meta) = metas.pop() {
+                                match meta {
+                                    syn::Meta::NameValue(value) => {
+                                        carries_text |=
+                                            value.path.is_ident("doc") &&
+                                                matches!(
+                                                    &value.value,
+                                                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(_), .. })
+                                                );
+                                    },
+                                    syn::Meta::List(list) => {
+                                        if !list.path.is_ident("cfg_attr") {
+                                            continue;
+                                        }
+                                        let Ok(nested) =
+                                            list.parse_args_with(
+                                                syn
+                                                ::punctuated
+                                                ::Punctuated::<syn::Meta, syn::Token![,]>
+                                                ::parse_terminated,
+                                            ) else {
+                                                continue;
+                                            };
+                                        metas.extend(nested.into_iter().skip(1));
+                                    },
+                                    syn::Meta::Path(_) => { },
+                                }
+                            }
+                            if carries_text {
+                                self
+                                    .found
+                                    .push(
+                                        (
+                                            collapse(&quote::ToTokens::to_token_stream(attribute).to_string()),
+                                            syn::spanned::Spanned::span(attribute).start().line,
+                                        ),
+                                    );
+                            }
+                            syn::visit::visit_attribute(self, attribute);
+                        }
+                    }
+
+                    let mut visitor = DocAttributes { found: vec![] };
+                    syn::visit::Visit::visit_file(&mut visitor, file);
+                    return visitor.found;
+                }
+
+                struct Insert {
+                    comment: Comment,
+                    inner: bool,
+                    key: HashLineColumn,
+                    pos: usize,
+                    relocated: bool,
+                }
+
+                fn pairs<
+                    T,
+                >(
+                    old: &[T],
+                    new: &[T],
+                    same: impl Fn(&T, &T) -> bool,
+                    swappable: impl Fn(&T, &T) -> bool,
+                ) -> Vec<Option<usize>> {
+                    let mut table = vec![
+                        vec![
+                            0u32;
+                            new.len() + 1
+                        ];
+                        old.len() + 1
+                    ];
+                    for i in (0 .. old.len()).rev() {
+                        for j in (0 .. new.len()).rev() {
+                            table[i][j] = if same(&old[i], &new[j]) {
+                                table[i + 1][j + 1] + 1
+                            } else {
+                                table[i + 1][j].max(table[i][j + 1])
+                            };
+                        }
+                    }
+                    let mut common = vec![];
+                    let mut i = 0;
+                    let mut j = 0;
+                    while i < old.len() && j < new.len() {
+                        if same(&old[i], &new[j]) {
+                            common.push((i, j));
+                            i += 1;
+                            j += 1;
+                        } else if table[i + 1][j] >= table[i][j + 1] {
+                            i += 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    let mut out = (0 .. new.len()).map(|_| None).collect::<Vec<_>>();
+                    let gap =
+                        |
+                            out: &mut Vec<Option<usize>>,
+                            old_run: std::ops::Range<usize>,
+                            new_run: std::ops::Range<usize>,
+                        | {
+                            let mut from = old_run.start;
+                            for into in new_run {
+                                while from < old_run.end && !swappable(&old[from], &new[into]) {
+                                    from += 1;
+                                }
+                                if from < old_run.end {
+                                    out[into] = Some(from);
+                                    from += 1;
+                                }
+                            }
+                        };
+                    let mut old_at = 0;
+                    let mut new_at = 0;
+                    for (i, j) in common {
+                        gap(&mut out, old_at .. i, new_at .. j);
+                        out[j] = Some(i);
+                        old_at = i + 1;
+                        new_at = j + 1;
+                    }
+                    gap(&mut out, old_at .. old.len(), new_at .. new.len());
+                    return out;
+                }
+
+                struct Spot {
+                    at: Vec<At>,
+                    code: String,
+                    comments: Vec<Comment>,
+                }
+
+                fn walk(
+                    whitespaces: &BTreeMap<HashLineColumn, Vec<Whitespace>>,
+                    block_whitespaces: &BTreeMap<HashLineColumn, Vec<Whitespace>>,
+                    text: &str,
+                ) -> Vec<Spot> {
+                    let lines = text.lines().collect::<Vec<_>>();
+                    let mut out = vec![];
+                    let mut ordered =
+                        whitespaces
+                            .iter()
+                            .map(|(key, group)| (key, group, false))
+                            .chain(block_whitespaces.iter().map(|(key, group)| (key, group, true)))
+                            .collect::<Vec<_>>();
+                    ordered.sort_by_key(|(key, _, inner)| {
+                        let place = match (key.0.line, inner) {
+                            (0, true) => 0,
+                            (0, false) => 2,
+                            _ => 1,
+                        };
+                        return (place, **key, *inner);
+                    });
+                    for (key, group, inner) in ordered {
+                        let mut at = vec![];
+                        let mut comments = vec![];
+                        for (index, whitespace) in group.iter().enumerate() {
+                            let WhitespaceMode::Comment(comment) = &whitespace.mode else {
+                                continue;
+                            };
+                            if comment.mode == CommentMode::Directive {
+                                continue;
+                            }
+                            if collapse(&comment.lines).is_empty() {
+                                continue;
+                            }
+                            at.push(At {
+                                key: *key,
+                                index: index,
+                                inner: inner,
+                            });
+                            comments.push(comment.clone());
+                        }
+                        if comments.is_empty() {
+                            continue;
+                        }
+                        let code = match (key.0.line, inner) {
+                            (0, true) => "\u{0}start of file".to_string(),
+                            (0, false) => "\u{0}end of file".to_string(),
+                            (line, true) => format!("\u{0}inside {}", collapse(lines[line - 1])),
+                            (line, false) => anchor(&lines, line),
+                        };
+                        out.push(Spot {
+                            at: at,
+                            code: code,
+                            comments: comments,
+                        });
+                    }
+                    return out;
+                }
+
                 let (shebang, body) = match source.starts_with("#!/") {
                     false => (None, source.as_str()),
                     true => {
@@ -410,7 +630,7 @@ fn main() {
                         }
                     }
                 }
-                let spots = comments::walk(&whitespaces, &block_whitespaces, body);
+                let spots = walk(&whitespaces, &block_whitespaces, body);
                 let before = match was.get(path) {
                     None => vec![],
                     Some(old) => {
@@ -419,10 +639,10 @@ fn main() {
                                 config.keep_max_blank_lines,
                                 old,
                             ).map_err(|e| format!("cannot be read: {}", e))?;
-                        comments::walk(&whitespaces, &block_whitespaces, old)
+                        walk(&whitespaces, &block_whitespaces, old)
                     },
                 };
-                let anchored = comments::pairs(&before, &spots, |old, new| return old.code == new.code, |old, new| {
+                let anchored = pairs(&before, &spots, |old, new| return old.code == new.code, |old, new| {
                     let left = old.code.split_whitespace().collect::<BTreeSet<_>>();
                     let right = new.code.split_whitespace().collect::<BTreeSet<_>>();
                     let most = left.len().max(right.len());
@@ -441,11 +661,10 @@ fn main() {
                         None => &[],
                     };
                     let matched =
-                        comments::pairs(
+                        pairs(
                             older,
                             &spot.comments,
-                            |old, new| return old.mode == new.mode &&
-                                comments::collapse(&old.lines) == comments::collapse(&new.lines),
+                            |old, new| return old.mode == new.mode && collapse(&old.lines) == collapse(&new.lines),
                             |old, new| return old.mode == new.mode,
                         );
                     let mut kept = vec![
@@ -458,7 +677,7 @@ fn main() {
                             continue;
                         };
                         kept[from] = Some(index);
-                        if comments::collapse(&older[from].lines) == comments::collapse(&comment.lines) {
+                        if collapse(&older[from].lines) == collapse(&comment.lines) {
                             continue;
                         }
                         restore.push((into, index, older[from].clone()));
@@ -471,7 +690,7 @@ fn main() {
                             Some(index) => spot.at[*index].index + 1,
                             None => spot.at[kept[from..].iter().flatten().next().copied().unwrap_or(0)].index,
                         };
-                        inserts.push(comments::Insert {
+                        inserts.push(Insert {
                             inner: spot.at[0].inner,
                             key: spot.at[0].key,
                             pos: pos,
@@ -502,8 +721,8 @@ fn main() {
                             let line = [false, true].into_iter().find_map(|context| {
                                 let label = |lines: &[&str], line: usize| {
                                     let mut out = match inner {
-                                        true => comments::collapse(lines[line - 1]),
-                                        false => comments::anchor(lines, line),
+                                        true => collapse(lines[line - 1]),
+                                        false => anchor(lines, line),
                                     };
                                     if context {
                                         let before =
@@ -544,7 +763,7 @@ fn main() {
                             continue;
                         }
                         for comment in &spot.comments {
-                            inserts.push(comments::Insert {
+                            inserts.push(Insert {
                                 inner: inner,
                                 key: key,
                                 pos: usize::MAX,
@@ -573,11 +792,11 @@ fn main() {
                         extract_whitespaces(config.keep_max_blank_lines, old)
                             .ok()
                             .and_then(|(_, _, tokens)| syn::parse2::<syn::File>(tokens).ok());
-                    for (text, _) in old_parsed.iter().flat_map(comments::doc_attributes) {
+                    for (text, _) in old_parsed.iter().flat_map(doc_attributes) {
                         *old_docs.entry(text).or_default() += 1;
                     }
                 }
-                for (text, line) in comments::doc_attributes(&parsed) {
+                for (text, line) in doc_attributes(&parsed) {
                     match old_docs.get_mut(&text) {
                         Some(count) if *count > 0 => {
                             *count -= 1;
@@ -1094,16 +1313,17 @@ fn main() {
             let home =
                 scopes
                     .get(&def.key)
-                    .filter(|_| def.movable && !unmovable.contains(&def.key) && !large_elsewhere)
+                    .filter(|_| def.movable && !unmovable.contains(&def.key))
                     .and_then(|common| common.iter().rev().find(|scope| scope.key.starts_with("block:")))
-                    .filter(|block| !def.scopes.iter().any(|scope| scope.key == block.key));
+                    .filter(|block| !def.scopes.iter().any(|scope| scope.key == block.key))
+                    .map(|block| (block, block.key["block:".len()..].rsplitn(3, ':').last().unwrap_or("")))
+                    .filter(|(_, block_path)| def.lines <= 100 || *block_path == def.path);
             let message;
             if total == 0 {
                 message = format!("{} `{}` is never used; delete it", def.kind, def.name);
             } else if def.inlinable && total == 1 && by_hand == 1 && !large_elsewhere {
                 message = format!("{} `{}` is used exactly once; inline it into its one caller", def.kind, def.name);
-            } else if let Some(block) = home {
-                let block_path = block.key["block:".len()..].rsplitn(3, ':').last().unwrap_or("");
+            } else if let Some((block, block_path)) = home {
                 let place = match block_path == def.path {
                     true => block.label.clone(),
                     false => format!(

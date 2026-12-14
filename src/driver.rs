@@ -6,13 +6,6 @@ use {
             place,
             scopes,
         },
-        style::{
-            Checker,
-            diverges,
-            is_screaming,
-            is_snake,
-            is_upper_camel,
-        },
         wire::{
             BINARY_PACKAGES_ENV,
             Def,
@@ -22,8 +15,12 @@ use {
             report_name,
         },
     },
-    rustc_hir::def::DefKind,
+    rustc_hir::{
+        def::DefKind,
+        intravisit::Visitor,
+    },
     rustc_middle::ty::TyCtxt,
+    rustc_span::Span,
     std::{
         collections::HashMap,
         process::exit,
@@ -51,11 +48,94 @@ impl rustc_driver::Callbacks for Callbacks {
                 )
                 .collect::<Vec<_>>();
         {
+            struct Checker<'a, 'tcx> {
+                report: &'a mut Report,
+                tcx: TyCtxt<'tcx>,
+            }
+
+            impl<'a, 'tcx> Checker<'a, 'tcx> {
+                fn name(&mut self, span: Span, name: &str, kind: &str, style: &str, ok: bool) {
+                    if ok {
+                        return;
+                    }
+                    self.problem("naming", span, format!("{} `{}` should be {}", kind, name, style));
+                }
+
+                fn problem(&mut self, check: &str, span: Span, message: String) {
+                    if span.from_expansion() {
+                        return;
+                    }
+                    let Some((path, line, _)) = place(self.tcx, span) else {
+                        return;
+                    };
+                    self.report.problems.push(Problem {
+                        check: check.to_string(),
+                        path: path,
+                        line: line,
+                        message: message,
+                    });
+                }
+            }
+
+            impl<'a, 'tcx> Visitor<'tcx> for Checker<'a, 'tcx> {
+                type NestedFilter = rustc_middle::hir::nested_filter::All;
+
+                fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
+                    return self.tcx;
+                }
+
+                fn visit_expr(&mut self, expr: &'tcx rustc_hir::Expr<'tcx>) {
+                    if let rustc_hir::ExprKind::Struct(_, fields, _) = expr.kind {
+                        for field in fields {
+                            if !field.is_shorthand {
+                                continue;
+                            }
+                            let name = field.ident.name.to_string();
+                            self.problem(
+                                "shorthand",
+                                field.ident.span,
+                                format!("field `{0}` uses shorthand; write `{0}: {0}`", name),
+                            );
+                        }
+                    }
+                    rustc_hir::intravisit::walk_expr(self, expr);
+                }
+
+                fn visit_pat(&mut self, pat: &'tcx rustc_hir::Pat<'tcx>) {
+                    if let rustc_hir::PatKind::Binding(_, _, ident, _) = pat.kind {
+                        let name = ident.name.to_string();
+                        if !is_upper_camel(&name) {
+                            self.name(ident.span, &name, "binding", "snake_case", is_snake(&name));
+                        }
+                    }
+                    rustc_hir::intravisit::walk_pat(self, pat);
+                }
+            }
+
+            fn is_snake(name: &str) -> bool {
+                return !name.trim_start_matches('_').chars().any(|c| c.is_uppercase());
+            }
+
+            fn is_upper_camel(name: &str) -> bool {
+                let name = name.trim_matches('_');
+                if name.is_empty() {
+                    return true;
+                }
+                if name.contains('_') {
+                    return false;
+                }
+                return name.chars().next().map(|c| !c.is_lowercase()).unwrap_or(true);
+            }
+
             let mut checker = Checker {
                 tcx: tcx,
                 report: &mut report,
             };
             for def_id in local_defs.iter().copied() {
+                fn is_screaming(name: &str) -> bool {
+                    return !name.trim_start_matches('_').chars().any(|c| c.is_lowercase());
+                }
+
                 let kind = tcx.def_kind(def_id);
                 let Some(name) = tcx.opt_item_name(def_id.to_def_id()) else {
                     continue;
@@ -156,6 +236,40 @@ impl rustc_driver::Callbacks for Callbacks {
             }
         }
         for owner in tcx.hir_body_owners() {
+            fn diverges<
+                'tcx,
+            >(typeck: &rustc_middle::ty::TypeckResults<'tcx>, expr: &rustc_hir::Expr<'tcx>) -> bool {
+                if typeck.expr_ty(expr).is_never() {
+                    return true;
+                }
+                return match expr.kind {
+                    rustc_hir::ExprKind::Ret(..) | rustc_hir::ExprKind::Become(..) => true,
+                    rustc_hir::ExprKind::Break(..) | rustc_hir::ExprKind::Continue(..) => true,
+                    rustc_hir::ExprKind::Block(block, _) => {
+                        if let Some(tail) = block.expr {
+                            diverges(typeck, tail)
+                        } else if let Some(last) = block.stmts.last() {
+                            match last.kind {
+                                rustc_hir::StmtKind::Semi(expr) | rustc_hir::StmtKind::Expr(expr) => diverges(
+                                    typeck,
+                                    expr,
+                                ),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    rustc_hir::ExprKind::If(_, then, Some(other)) => {
+                        diverges(typeck, then) && diverges(typeck, other)
+                    },
+                    rustc_hir::ExprKind::Match(_, arms, _) => {
+                        !arms.is_empty() && arms.iter().all(|arm| diverges(typeck, arm.body))
+                    },
+                    _ => false,
+                };
+            }
+
             let kind = tcx.def_kind(owner);
             if !matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Closure) {
                 continue;
@@ -247,6 +361,22 @@ impl rustc_driver::Callbacks for Callbacks {
             let executable_only =
                 in_binary_package ||
                     tcx.crate_types().iter().all(|kind| *kind == rustc_session::config::CrateType::Executable);
+            let span_lines = |def_id: rustc_hir::def_id::LocalDefId| {
+                let map = tcx.sess.source_map();
+                let full = tcx.source_span(def_id).source_callsite();
+                return map.lookup_char_pos(full.hi()).line + 1 - map.lookup_char_pos(full.lo()).line;
+            };
+            let mut impl_lines = HashMap::<rustc_hir::def_id::LocalDefId, usize>::new();
+            for def_id in local_defs.iter().copied() {
+                if !matches!(tcx.def_kind(def_id), DefKind::Impl { .. }) || tcx.def_span(def_id).from_expansion() {
+                    continue;
+                }
+                let own =
+                    tcx.type_of(def_id).instantiate_identity().ty_adt_def().and_then(|adt| adt.did().as_local());
+                if let Some(own) = own {
+                    *impl_lines.entry(own).or_default() += span_lines(def_id);
+                }
+            }
             for def_id in local_defs.iter().copied() {
                 let kind = tcx.def_kind(def_id);
                 let described = match kind {
@@ -329,11 +459,15 @@ impl rustc_driver::Callbacks for Callbacks {
                     _ => (false, false),
                 };
                 let lines = match kind {
-                    DefKind::Fn | DefKind::AssocFn => {
-                        let map = tcx.sess.source_map();
-                        let full = tcx.source_span(def_id).source_callsite();
-                        map.lookup_char_pos(full.hi()).line + 1 - map.lookup_char_pos(full.lo()).line
-                    },
+                    DefKind::Fn |
+                    DefKind::AssocFn |
+                    DefKind::Struct |
+                    DefKind::Enum |
+                    DefKind::Union |
+                    DefKind::Trait => span_lines(
+                        def_id,
+                    ) +
+                        impl_lines.get(&def_id).copied().unwrap_or(0),
                     _ => 0,
                 };
                 report.defs.push(Def {

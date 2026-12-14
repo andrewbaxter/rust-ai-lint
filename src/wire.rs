@@ -5,7 +5,6 @@ use serde::{
 
 pub const BINARY_PACKAGES_ENV: &str = "RUST_AI_LINT_BINARY_PACKAGES";
 pub const TESTED_TARGETS_ENV: &str = "RUST_AI_LINT_TESTED_TARGETS";
-pub const WRAP_ENV: &str = "RUST_AI_LINT_WRAP";
 
 #[derive(Serialize, Deserialize)]
 pub struct Def {
