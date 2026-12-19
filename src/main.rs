@@ -1121,13 +1121,8 @@ fn main() {
                         };
                         match message.get("reason").and_then(|v| v.as_str()) {
                             Some("compiler-message") => {
-                                if let Some(rendered) =
-                                    message.pointer("/message/rendered").and_then(|v| v.as_str()) {
-                                    eprint!("{}", rendered);
-                                }
-                                if message.pointer("/message/level").and_then(|v| v.as_str()) != Some("warning") {
-                                    continue;
-                                }
+                                let warning =
+                                    message.pointer("/message/level").and_then(|v| v.as_str()) == Some("warning");
                                 let primary =
                                     message
                                         .pointer("/message/spans")
@@ -1137,6 +1132,28 @@ fn main() {
                                         .find(
                                             |span| span.get("is_primary").and_then(|v| v.as_bool()) == Some(true),
                                         );
+                                let from_macro = primary.is_some_and(|primary| {
+                                    let mut expansion = primary.get("expansion");
+                                    while let Some(step) = expansion.filter(|step| !step.is_null()) {
+                                        let name =
+                                            step.get("macro_decl_name").and_then(|v| v.as_str()).unwrap_or("");
+                                        if !name.starts_with("desugaring of ") {
+                                            return true;
+                                        }
+                                        expansion = step.pointer("/span/expansion");
+                                    }
+                                    return false;
+                                });
+                                if warning && from_macro {
+                                    continue;
+                                }
+                                if let Some(rendered) =
+                                    message.pointer("/message/rendered").and_then(|v| v.as_str()) {
+                                    eprint!("{}", rendered);
+                                }
+                                if !warning {
+                                    continue;
+                                }
                                 let Some(primary) = primary else {
                                     continue;
                                 };

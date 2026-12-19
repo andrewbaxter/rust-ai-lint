@@ -3,6 +3,7 @@ use {
         collect::{
             Walk,
             def_key,
+            generated,
             place,
             scopes,
         },
@@ -35,6 +36,28 @@ impl rustc_driver::Callbacks for Callbacks {
         _compiler: &rustc_interface::interface::Compiler,
         tcx: TyCtxt<'_>,
     ) -> rustc_driver::Compilation {
+        fn problem(
+            tcx: TyCtxt<'_>,
+            report: &mut Report,
+            owner: rustc_hir::def_id::LocalDefId,
+            check: &str,
+            span: Span,
+            message: String,
+        ) {
+            if span.from_expansion() || generated(tcx, owner) {
+                return;
+            }
+            let Some((path, line, _)) = place(tcx, span) else {
+                return;
+            };
+            report.problems.push(Problem {
+                check: check.to_string(),
+                path: path,
+                line: line,
+                message: message,
+            });
+        }
+
         let mut report = Report::default();
         let lowered = &tcx.hir_crate(()).owners;
         let local_defs =
@@ -54,26 +77,23 @@ impl rustc_driver::Callbacks for Callbacks {
             }
 
             impl<'a, 'tcx> Checker<'a, 'tcx> {
-                fn name(&mut self, span: Span, name: &str, kind: &str, style: &str, ok: bool) {
+                fn name(
+                    &mut self,
+                    owner: rustc_hir::def_id::LocalDefId,
+                    span: Span,
+                    name: &str,
+                    kind: &str,
+                    style: &str,
+                    ok: bool,
+                ) {
                     if ok {
                         return;
                     }
-                    self.problem("naming", span, format!("{} `{}` should be {}", kind, name, style));
+                    self.problem(owner, "naming", span, format!("{} `{}` should be {}", kind, name, style));
                 }
 
-                fn problem(&mut self, check: &str, span: Span, message: String) {
-                    if span.from_expansion() {
-                        return;
-                    }
-                    let Some((path, line, _)) = place(self.tcx, span) else {
-                        return;
-                    };
-                    self.report.problems.push(Problem {
-                        check: check.to_string(),
-                        path: path,
-                        line: line,
-                        message: message,
-                    });
+                fn problem(&mut self, owner: rustc_hir::def_id::LocalDefId, check: &str, span: Span, message: String) {
+                    problem(self.tcx, self.report, owner, check, span, message);
                 }
             }
 
@@ -92,6 +112,7 @@ impl rustc_driver::Callbacks for Callbacks {
                             }
                             let name = field.ident.name.to_string();
                             self.problem(
+                                self.tcx.hir_get_parent_item(field.hir_id).def_id,
                                 "shorthand",
                                 field.ident.span,
                                 format!("field `{0}` uses shorthand; write `{0}: {0}`", name),
@@ -105,7 +126,14 @@ impl rustc_driver::Callbacks for Callbacks {
                     if let rustc_hir::PatKind::Binding(_, _, ident, _) = pat.kind {
                         let name = ident.name.to_string();
                         if !is_upper_camel(&name) {
-                            self.name(ident.span, &name, "binding", "snake_case", is_snake(&name));
+                            self.name(
+                                self.tcx.hir_get_parent_item(pat.hir_id).def_id,
+                                ident.span,
+                                &name,
+                                "binding",
+                                "snake_case",
+                                is_snake(&name),
+                            );
                         }
                     }
                     rustc_hir::intravisit::walk_pat(self, pat);
@@ -143,21 +171,46 @@ impl rustc_driver::Callbacks for Callbacks {
                 let Some(span) = tcx.def_ident_span(def_id.to_def_id()) else {
                     continue;
                 };
-                if span.from_expansion() {
-                    continue;
-                }
                 let name = name.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
                 match kind {
-                    DefKind::Struct => checker.name(span, &name, "struct", "UpperCamelCase", is_upper_camel(&name)),
-                    DefKind::Enum => checker.name(span, &name, "enum", "UpperCamelCase", is_upper_camel(&name)),
-                    DefKind::Union => checker.name(span, &name, "union", "UpperCamelCase", is_upper_camel(&name)),
-                    DefKind::Trait => checker.name(span, &name, "trait", "UpperCamelCase", is_upper_camel(&name)),
+                    DefKind::Struct => checker.name(
+                        def_id,
+                        span,
+                        &name,
+                        "struct",
+                        "UpperCamelCase",
+                        is_upper_camel(&name),
+                    ),
+                    DefKind::Enum => checker.name(
+                        def_id,
+                        span,
+                        &name,
+                        "enum",
+                        "UpperCamelCase",
+                        is_upper_camel(&name),
+                    ),
+                    DefKind::Union => checker.name(
+                        def_id,
+                        span,
+                        &name,
+                        "union",
+                        "UpperCamelCase",
+                        is_upper_camel(&name),
+                    ),
+                    DefKind::Trait => checker.name(
+                        def_id,
+                        span,
+                        &name,
+                        "trait",
+                        "UpperCamelCase",
+                        is_upper_camel(&name),
+                    ),
                     DefKind::TyAlias => {
-                        checker.name(span, &name, "type alias", "UpperCamelCase", is_upper_camel(&name))
+                        checker.name(def_id, span, &name, "type alias", "UpperCamelCase", is_upper_camel(&name))
                     },
                     DefKind::Variant => {
-                        checker.name(span, &name, "variant", "UpperCamelCase", is_upper_camel(&name))
+                        checker.name(def_id, span, &name, "variant", "UpperCamelCase", is_upper_camel(&name))
                     },
                     DefKind::TyParam => {
                         let synthetic =
@@ -171,23 +224,37 @@ impl rustc_driver::Callbacks for Callbacks {
                                 )
                             );
                         if !synthetic {
-                            checker.name(span, &name, "type parameter", "UpperCamelCase", is_upper_camel(&name))
+                            checker.name(
+                                def_id,
+                                span,
+                                &name,
+                                "type parameter",
+                                "UpperCamelCase",
+                                is_upper_camel(&name),
+                            )
                         }
                     },
-                    DefKind::Fn => checker.name(span, &name, "function", "snake_case", is_snake(&name)),
-                    DefKind::AssocFn => checker.name(span, &name, "method", "snake_case", is_snake(&name)),
-                    DefKind::Mod => checker.name(span, &name, "module", "snake_case", is_snake(&name)),
-                    DefKind::Field => checker.name(span, &name, "field", "snake_case", is_snake(&name)),
+                    DefKind::Fn => checker.name(def_id, span, &name, "function", "snake_case", is_snake(&name)),
+                    DefKind::AssocFn => checker.name(def_id, span, &name, "method", "snake_case", is_snake(&name)),
+                    DefKind::Mod => checker.name(def_id, span, &name, "module", "snake_case", is_snake(&name)),
+                    DefKind::Field => checker.name(def_id, span, &name, "field", "snake_case", is_snake(&name)),
                     DefKind::Const { .. } | DefKind::AssocConst { .. } => {
-                        checker.name(span, &name, "const", "SCREAMING_SNAKE_CASE", is_screaming(&name))
+                        checker.name(def_id, span, &name, "const", "SCREAMING_SNAKE_CASE", is_screaming(&name))
                     },
                     DefKind::Static { .. } => {
-                        checker.name(span, &name, "static", "SCREAMING_SNAKE_CASE", is_screaming(&name))
+                        checker.name(def_id, span, &name, "static", "SCREAMING_SNAKE_CASE", is_screaming(&name))
                     },
                     DefKind::AssocTy => {
-                        checker.name(span, &name, "associated type", "UpperCamelCase", is_upper_camel(&name))
+                        checker.name(
+                            def_id,
+                            span,
+                            &name,
+                            "associated type",
+                            "UpperCamelCase",
+                            is_upper_camel(&name),
+                        )
                     },
-                    DefKind::Macro(..) => checker.name(span, &name, "macro", "snake_case", is_snake(&name)),
+                    DefKind::Macro(..) => checker.name(def_id, span, &name, "macro", "snake_case", is_snake(&name)),
                     _ => { },
                 }
                 let non_exhaustive = match kind {
@@ -203,6 +270,7 @@ impl rustc_driver::Callbacks for Callbacks {
                 };
                 if non_exhaustive {
                     checker.problem(
+                        def_id,
                         "non_exhaustive",
                         span,
                         format!("`{}` is marked `#[non_exhaustive]`; remove the attribute", name),
@@ -235,7 +303,7 @@ impl rustc_driver::Callbacks for Callbacks {
                         ),
                     };
                     if let Some(message) = shape {
-                        checker.problem("variants", span, message);
+                        checker.problem(def_id, "variants", span, message);
                     }
                 }
             }
@@ -249,9 +317,6 @@ impl rustc_driver::Callbacks for Callbacks {
                     continue;
                 }
                 let span = attr.span();
-                if span.from_expansion() {
-                    continue;
-                }
                 let Ok(text) = map.span_to_snippet(span) else {
                     continue;
                 };
@@ -272,15 +337,14 @@ impl rustc_driver::Callbacks for Callbacks {
                 let Some(lint) = named else {
                     continue;
                 };
-                let Some((path, line, _)) = place(tcx, span) else {
-                    continue;
-                };
-                report.problems.push(Problem {
-                    check: "suppressions".to_string(),
-                    path: path,
-                    line: line,
-                    message: format!("`{}` is silenced here; delete the code the warning is about instead", lint),
-                });
+                problem(
+                    tcx,
+                    &mut report,
+                    def_id,
+                    "suppressions",
+                    span,
+                    format!("`{}` is silenced here; delete the code the warning is about instead", lint),
+                );
             }
         }
         for owner in tcx.hir_body_owners() {
@@ -326,9 +390,6 @@ impl rustc_driver::Callbacks for Callbacks {
             let async_block =
                 matches!(coroutine, Some(rustc_hir::CoroutineKind::Desugared(_, rustc_hir::CoroutineSource::Block)));
             if kind == DefKind::Closure && coroutine.is_some() && !async_block {
-                continue;
-            }
-            if tcx.def_span(owner).from_expansion() {
                 continue;
             }
             let value = tcx.hir_body_owned_by(owner).value;
@@ -378,10 +439,6 @@ impl rustc_driver::Callbacks for Callbacks {
             if diverges(typeck, tail) {
                 continue;
             }
-            let Some((path, line, _)) =
-                place(tcx, tcx.def_ident_span(owner).unwrap_or(tcx.def_span(owner))) else {
-                    continue;
-                };
             let name = tcx.opt_item_name(owner.to_def_id()).map(|n| n.to_string()).unwrap_or_default();
             let described = match kind {
                 DefKind::Fn => format!("function `{}`", name),
@@ -389,12 +446,14 @@ impl rustc_driver::Callbacks for Callbacks {
                 _ if async_block => "this async block".to_string(),
                 _ => "this closure".to_string(),
             };
-            report.problems.push(Problem {
-                check: "returns".to_string(),
-                path: path,
-                line: line,
-                message: format!("{} hands back a value as a tail expression; write `return`", described),
-            });
+            problem(
+                tcx,
+                &mut report,
+                owner,
+                "returns",
+                tcx.def_ident_span(owner).unwrap_or(tcx.def_span(owner)),
+                format!("{} hands back a value as a tail expression; write `return`", described),
+            );
         }
         if !tcx.sess.opts.test {
             let in_binary_package =
@@ -416,7 +475,7 @@ impl rustc_driver::Callbacks for Callbacks {
             };
             let mut impl_lines = HashMap::<rustc_hir::def_id::LocalDefId, usize>::new();
             for def_id in local_defs.iter().copied() {
-                if !matches!(tcx.def_kind(def_id), DefKind::Impl { .. }) || tcx.def_span(def_id).from_expansion() {
+                if !matches!(tcx.def_kind(def_id), DefKind::Impl { .. }) || generated(tcx, def_id) {
                     continue;
                 }
                 let own =
@@ -442,10 +501,10 @@ impl rustc_driver::Callbacks for Callbacks {
                 let Some(name) = tcx.opt_item_name(def_id.to_def_id()) else {
                     continue;
                 };
-                let span = tcx.def_span(def_id);
-                if span.from_expansion() {
+                if generated(tcx, def_id) {
                     continue;
                 }
+                let span = tcx.def_span(def_id);
                 let Some((path, line, _)) = place(tcx, span) else {
                     continue;
                 };
@@ -539,7 +598,7 @@ impl rustc_driver::Callbacks for Callbacks {
                 let rustc_hir::ItemKind::Use(path, rustc_hir::UseKind::Single(ident)) = item.kind else {
                     continue;
                 };
-                if item.span.from_expansion() || ident.name.as_str().starts_with('_') {
+                if generated(tcx, item.owner_id.def_id) || ident.name.as_str().starts_with('_') {
                     continue;
                 }
                 if !tcx.effective_visibilities(()).is_exported(item.owner_id.def_id) {
@@ -597,7 +656,7 @@ impl rustc_driver::Callbacks for Callbacks {
                 report: &mut report,
                 in_or_pattern: 0,
                 in_const_arg: 0,
-                generated: false,
+                generated: HashMap::new(),
             };
             tcx.hir_visit_all_item_likes_in_crate(&mut walk);
         }
@@ -647,6 +706,31 @@ impl rustc_driver::Callbacks for Callbacks {
     }
 
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        config.override_queries = Some(|_session, providers| {
+            static DEFAULT_SHALLOW_LINT_LEVELS_ON: std
+            ::sync
+            ::OnceLock<for<'tcx> fn(TyCtxt<'tcx>, rustc_hir::OwnerId) -> rustc_middle::lint::ShallowLintLevelMap> =
+                std::sync::OnceLock::new();
+            DEFAULT_SHALLOW_LINT_LEVELS_ON.get_or_init(|| providers.queries.shallow_lint_levels_on);
+            providers.queries.shallow_lint_levels_on = |tcx, owner| {
+                let mut levels =
+                    (DEFAULT_SHALLOW_LINT_LEVELS_ON.get().expect("query provider saved before use"))(tcx, owner);
+                if generated(tcx, owner.def_id) {
+                    levels
+                        .specs
+                        .get_mut_or_insert_default(rustc_hir::ItemLocalId::ZERO)
+                        .insert(
+                            rustc_lint_defs::LintId::of(rustc_lint_defs::builtin::WARNINGS),
+                            rustc_middle::lint::LevelAndSource {
+                                level: rustc_lint_defs::Level::Allow,
+                                lint_id: None,
+                                src: rustc_middle::lint::LintLevelSource::Default,
+                            },
+                        );
+                }
+                return levels;
+            };
+        });
         if config.opts.test {
             return;
         }

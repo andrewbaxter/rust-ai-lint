@@ -64,6 +64,22 @@ pub fn def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     return format!("def:{}:{}", flavor, path);
 }
 
+pub fn generated(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    let mut at = Some(def_id.to_def_id());
+    while let Some(def_id) = at {
+        let mut ctxt = tcx.def_span(def_id).ctxt();
+        while !ctxt.is_root() {
+            let expansion = ctxt.outer_expn_data();
+            if !matches!(expansion.kind, rustc_span::ExpnKind::Desugaring(_)) {
+                return true;
+            }
+            ctxt = expansion.call_site.ctxt();
+        }
+        at = tcx.opt_parent(def_id);
+    }
+    return false;
+}
+
 pub fn place(tcx: TyCtxt<'_>, span: Span) -> Option<(String, usize, usize)> {
     let span = span.source_callsite();
     let map = tcx.sess.source_map();
@@ -147,7 +163,7 @@ pub fn scopes(tcx: TyCtxt<'_>, at: HirId) -> Vec<Scope> {
 }
 
 pub struct Walk<'a, 'tcx> {
-    pub generated: bool,
+    pub generated: HashMap<LocalDefId, bool>,
     pub imports: HashMap<(LocalDefId, Symbol), Vec<(DefId, Vec<Res>)>>,
     pub in_const_arg: usize,
     pub in_or_pattern: usize,
@@ -156,12 +172,18 @@ pub struct Walk<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> Walk<'a, 'tcx> {
+    fn generated(&mut self, at: HirId) -> bool {
+        let owner = self.tcx.hir_get_parent_item(at).def_id;
+        let tcx = self.tcx;
+        return *self.generated.entry(owner).or_insert_with(|| generated(tcx, owner));
+    }
+
     fn record(&mut self, key: String, span: Span, at: HirId) {
         let site = match place(self.tcx, span) {
             Some((path, line, col)) => format!("{}:{}:{}", path, line, col),
             None => format!("{:?}", span),
         };
-        let generated = self.generated || span.from_expansion();
+        let generated = span.from_expansion() || self.generated(at);
         let test = self.tcx.sess.is_test_crate() && key.starts_with("def:");
         self.report.uses.push(Use {
             scopes: scopes(self.tcx, at),
@@ -329,23 +351,13 @@ impl<'a, 'tcx> Visitor<'tcx> for Walk<'a, 'tcx> {
         rustc_hir::intravisit::walk_expr(self, expr);
     }
 
-    fn visit_impl_item(&mut self, item: &'tcx rustc_hir::ImplItem<'tcx>) {
-        let previous = self.generated;
-        self.generated = previous || item.span.from_expansion();
-        rustc_hir::intravisit::walk_impl_item(self, item);
-        self.generated = previous;
-    }
-
     fn visit_item(&mut self, item: &'tcx rustc_hir::Item<'tcx>) {
         if let rustc_hir::ItemKind::Use(path, _) = item.kind {
             let last = path.res.present_items().collect::<Vec<_>>();
             self.record_imports(path.segments, &last, item.hir_id());
             return;
         }
-        let previous = self.generated;
-        self.generated = previous || item.span.from_expansion();
         rustc_hir::intravisit::walk_item(self, item);
-        self.generated = previous;
     }
 
     fn visit_pat(&mut self, pat: &'tcx rustc_hir::Pat<'tcx>) {
@@ -403,7 +415,7 @@ impl<'a, 'tcx> Visitor<'tcx> for Walk<'a, 'tcx> {
             }
         }
         if let rustc_hir::PatKind::Binding(_, _, ident, _) = pat.kind {
-            if !ident.span.from_expansion() && self.in_or_pattern == 0 {
+            if !ident.span.from_expansion() && self.in_or_pattern == 0 && !self.generated(pat.hir_id) {
                 if let (Some(key), Some((path, line, _))) =
                     (binding_key(self.tcx, ident.span), place(self.tcx, ident.span)) {
                     let name = ident.name.to_string();
@@ -435,12 +447,5 @@ impl<'a, 'tcx> Visitor<'tcx> for Walk<'a, 'tcx> {
             }
         }
         rustc_hir::intravisit::walk_path(self, path);
-    }
-
-    fn visit_trait_item(&mut self, item: &'tcx rustc_hir::TraitItem<'tcx>) {
-        let previous = self.generated;
-        self.generated = previous || item.span.from_expansion();
-        rustc_hir::intravisit::walk_trait_item(self, item);
-        self.generated = previous;
     }
 }
