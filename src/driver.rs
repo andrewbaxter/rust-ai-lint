@@ -220,6 +220,9 @@ impl rustc_driver::Callbacks for Callbacks {
                     return !name.trim_start_matches('_').chars().any(|c| c.is_lowercase());
                 }
 
+                if skipped(tcx, def_id) {
+                    continue;
+                }
                 let kind = tcx.def_kind(def_id);
                 let Some(name) = tcx.opt_item_name(def_id.to_def_id()) else {
                     continue;
@@ -771,18 +774,26 @@ impl rustc_driver::Callbacks for Callbacks {
             providers.queries.shallow_lint_levels_on = |tcx, owner| {
                 let mut levels =
                     (DEFAULT_SHALLOW_LINT_LEVELS_ON.get().expect("query provider saved before use"))(tcx, owner);
-                if generated(tcx, owner.def_id) {
+                let allowed = match generated(tcx, owner.def_id) {
+                    true => vec![rustc_lint_defs::LintId::of(rustc_lint_defs::builtin::WARNINGS)],
+                    false if skipped(tcx, owner.def_id) => {
+                        let store = rustc_lint::unerased_lint_store(tcx.sess);
+                        ["dead_code", "non_snake_case", "non_camel_case_types", "non_upper_case_globals"]
+                            .into_iter()
+                            .flat_map(|name| store.find_lints(name).unwrap_or_default().to_vec())
+                            .collect()
+                    },
+                    false => vec![],
+                };
+                for lint in allowed {
                     levels
                         .specs
                         .get_mut_or_insert_default(rustc_hir::ItemLocalId::ZERO)
-                        .insert(
-                            rustc_lint_defs::LintId::of(rustc_lint_defs::builtin::WARNINGS),
-                            rustc_middle::lint::LevelAndSource {
-                                level: rustc_lint_defs::Level::Allow,
-                                lint_id: None,
-                                src: rustc_middle::lint::LintLevelSource::Default,
-                            },
-                        );
+                        .insert(lint, rustc_middle::lint::LevelAndSource {
+                            level: rustc_lint_defs::Level::Allow,
+                            lint_id: None,
+                            src: rustc_middle::lint::LintLevelSource::Default,
+                        });
                 }
                 return levels;
             };
@@ -808,4 +819,59 @@ impl rustc_driver::Callbacks for Callbacks {
                 );
         }
     }
+}
+
+fn skipped(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::LocalDefId) -> bool {
+    if !tcx.sess.is_test_crate() {
+        return false;
+    }
+    let mut at = Some(def_id.to_def_id());
+    while let Some(def_id) = at {
+        let directive = |line: &str, name: &str| {
+            return line.trim().strip_prefix("//#").is_some_and(|text| text.trim() == name);
+        };
+        let span = tcx.def_span(def_id);
+        if span.from_expansion() {
+            return false;
+        }
+        let found = tcx.sess.source_map().lookup_byte_offset(span.lo());
+        if let Some(src) = found.sf.src.as_deref() {
+            let head = src.lines().take_while(|line| {
+                let line = line.trim();
+                return line.is_empty() || line.starts_with("//") || line.starts_with("#!");
+            }).any(|line| directive(line, "rust-ai-lint-file-skip"));
+            if head {
+                return true;
+            }
+            let mut above = src.get(..found.pos.0 as usize).unwrap_or("").trim_end();
+            loop {
+                if above.ends_with(']') {
+                    let mut depth = 0usize;
+                    let opening = above.char_indices().rev().find(|(_, c)| {
+                        match c {
+                            ']' => depth += 1,
+                            '[' => depth -= 1,
+                            _ => { },
+                        }
+                        return depth == 0;
+                    });
+                    let Some(attr) = opening.and_then(|(index, _)| above[..index].strip_suffix('#')) else {
+                        break;
+                    };
+                    above = attr.trim_end();
+                    continue;
+                }
+                let (rest, line) = above.rsplit_once('\n').unwrap_or(("", above));
+                if directive(line, "rust-ai-lint-skip") {
+                    return true;
+                }
+                if !line.trim().starts_with("//") {
+                    break;
+                }
+                above = rest.trim_end();
+            }
+        }
+        at = tcx.opt_parent(def_id);
+    }
+    return false;
 }
