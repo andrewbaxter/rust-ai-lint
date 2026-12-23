@@ -123,6 +123,62 @@ impl rustc_driver::Callbacks for Callbacks {
                 }
 
                 fn visit_pat(&mut self, pat: &'tcx rustc_hir::Pat<'tcx>) {
+                    if matches!(pat.kind, rustc_hir::PatKind::Struct(..) | rustc_hir::PatKind::TupleStruct(..)) &&
+                        !pat.span.from_expansion() {
+                        fn irrefutable<
+                            'tcx,
+                        >(typeck: &rustc_middle::ty::TypeckResults<'tcx>, pat: &rustc_hir::Pat<'tcx>) -> bool {
+                            fn is_struct<
+                                'tcx,
+                            >(typeck: &rustc_middle::ty::TypeckResults<'tcx>, pat: &rustc_hir::Pat<'tcx>) -> bool {
+                                return typeck.pat_ty(pat).ty_adt_def().is_some_and(|adt| adt.is_struct());
+                            }
+
+                            return match pat.kind {
+                                rustc_hir::PatKind::Missing |
+                                rustc_hir::PatKind::Wild |
+                                rustc_hir::PatKind::Err(..) => true,
+                                rustc_hir::PatKind::Binding(_, _, _, sub) => sub.is_none_or(
+                                    |sub| irrefutable(typeck, sub),
+                                ),
+                                rustc_hir::PatKind::Box(inner) |
+                                rustc_hir::PatKind::Deref(inner) |
+                                rustc_hir::PatKind::Ref(inner, ..) => irrefutable(
+                                    typeck,
+                                    inner,
+                                ),
+                                rustc_hir::PatKind::Tuple(inner, _) => inner
+                                    .iter()
+                                    .all(|p| irrefutable(typeck, p)),
+                                rustc_hir::PatKind::TupleStruct(_, inner, _) => {
+                                    is_struct(typeck, pat) && inner.iter().all(|p| irrefutable(typeck, p))
+                                },
+                                rustc_hir::PatKind::Struct(_, fields, _) => {
+                                    is_struct(typeck, pat) && fields.iter().all(|f| irrefutable(typeck, f.pat))
+                                },
+                                _ => false,
+                            };
+                        }
+
+                        let typeck = self.tcx.typeck(self.tcx.hir_enclosing_body_owner(pat.hir_id));
+                        if irrefutable(typeck, pat) {
+                            let name =
+                                typeck
+                                    .pat_ty(pat)
+                                    .ty_adt_def()
+                                    .map(|adt| self.tcx.item_name(adt.did()).to_string())
+                                    .unwrap_or_default();
+                            self.problem(
+                                self.tcx.hir_get_parent_item(pat.hir_id).def_id,
+                                "destructuring",
+                                pat.span,
+                                format!(
+                                    "struct `{}` is destructured but none of its fields are matched against; bind it to a name and use field access",
+                                    name
+                                ),
+                            );
+                        }
+                    }
                     if let rustc_hir::PatKind::Binding(_, _, ident, _) = pat.kind {
                         let name = ident.name.to_string();
                         if !is_upper_camel(&name) {

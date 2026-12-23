@@ -147,11 +147,9 @@ pub fn scopes(tcx: TyCtxt<'_>, at: HirId) -> Vec<Scope> {
                     }
                 }
             },
-            rustc_hir::Node::ImplItem(rustc_hir::ImplItem { owner_id, .. }) |
-            rustc_hir::Node::TraitItem(rustc_hir::TraitItem { owner_id, .. }) |
-            rustc_hir::Node::ForeignItem(rustc_hir::ForeignItem { owner_id, .. }) => {
+            rustc_hir::Node::ImplItem(..) | rustc_hir::Node::TraitItem(..) | rustc_hir::Node::ForeignItem(..) => {
                 out.push(Scope {
-                    key: def_key(tcx, owner_id.to_def_id()),
+                    key: def_key(tcx, hir_id.owner.to_def_id()),
                     label: String::new(),
                 });
             },
