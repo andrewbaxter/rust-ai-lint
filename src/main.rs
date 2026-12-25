@@ -130,7 +130,13 @@ fn main() {
             return std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
         }
 
-        fn report(mut problems: Vec<Problem>, root: &Path) -> i32 {
+        fn report(mut problems: Vec<Problem>, reverted: &BTreeSet<String>, root: &Path) -> i32 {
+            for path in reverted {
+                println!(
+                    "{}: [comments] reverted comment and documentation changes; those are human-only and rejected on purpose, don't reapply them",
+                    Path::new(path).strip_prefix(root).unwrap_or(Path::new(path)).display()
+                );
+            }
             for problem in &mut problems {
                 problem.path =
                     Path::new(&problem.path)
@@ -156,6 +162,7 @@ fn main() {
         let features: Vec<String> = args.features.unwrap_or_default().into_iter().map(|f| f.0).collect();
         let root = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {}", e))?;
         let mut problems: Vec<Problem> = vec![];
+        let mut reverted: BTreeSet<String> = BTreeSet::new();
         let repo = PathBuf::from(git(&root, &["rev-parse", "--show-toplevel"])?.trim());
         let known = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", against)]).is_ok();
         if !known && against != "HEAD" {
@@ -356,6 +363,9 @@ fn main() {
                 let Some(older) = was.get(path) else {
                     continue;
                 };
+                if *older != source {
+                    reverted.insert(at.display().to_string());
+                }
                 apply(&repo, path, mode, &at, &source, older, committing)?;
                 continue;
             }
@@ -774,8 +784,8 @@ fn main() {
                         }
                     }
                 }
-                for (into, index, older) in restore {
-                    let spot = &spots[into].at[index];
+                for (into, index, older) in &restore {
+                    let spot = &spots[*into].at[*index];
                     let group = match spot.inner {
                         true => &mut block_whitespaces,
                         false => &mut whitespaces,
@@ -783,8 +793,8 @@ fn main() {
                     let WhitespaceMode::Comment(comment) = &mut group[spot.index].mode else {
                         return Err("a comment left its anchor".to_string());
                     };
-                    comment.lines = older.lines;
-                    comment.mode = older.mode;
+                    comment.lines = older.lines.clone();
+                    comment.mode = older.mode.clone();
                 }
                 let parsed = syn::parse2::<syn::File>(tokens).map_err(|e| format!("cannot be parsed: {}", e))?;
                 let mut old_docs = BTreeMap::<String, usize>::new();
@@ -875,6 +885,9 @@ fn main() {
                         ),
                     );
                 }
+                if !restore.is_empty() || !remove.is_empty() || !inserts.is_empty() {
+                    reverted.insert(at.display().to_string());
+                }
                 return Ok(Some(match shebang {
                     Some(shebang) => format!("{}{}", shebang, done.rendered),
                     None => done.rendered,
@@ -913,7 +926,7 @@ fn main() {
             }
         }
         if manifests.is_empty() {
-            return Ok(report(problems, &root));
+            return Ok(report(problems, &reverted, &root));
         }
         let mut workspaces: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<Option<String>>>> = BTreeMap::new();
         let mut member_ids: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
@@ -1361,7 +1374,7 @@ fn main() {
                 message: message,
             });
         }
-        return Ok(report(problems, &root));
+        return Ok(report(problems, &reverted, &root));
     })() {
         Ok(code) => exit(code),
         Err(e) => {
